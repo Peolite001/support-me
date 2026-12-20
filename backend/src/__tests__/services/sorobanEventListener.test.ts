@@ -105,6 +105,13 @@ async function flushNotifications(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+// Donation notifications are scheduled via setImmediate. Drain them after
+// each test (before the next test's beforeEach clearAllMocks) so a callback
+// from one test can't add unexpected calls to the next test's assertions.
+afterEach(async () => {
+  await flushNotifications();
+});
+
 function donatedRawEvent(overrides: Partial<RawEvent> = {}): RawEvent {
   return {
     type: "contract",
