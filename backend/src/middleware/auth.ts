@@ -63,20 +63,22 @@ export function parseCookie(header: string | undefined, key: string): string | u
   return match ? decodeURIComponent(match[1]) : undefined;
 }
 
-// Typed as a plain `RequestHandler` (not `(req: AuthRequest, ...) => void`) so
-// it can be passed straight to `router.use`/`router.get` etc. without an
-// `as any` cast at every call site: a handler accepting the narrower
-// `AuthRequest` isn't assignable where Express expects one accepting
-// `Request`, even though this function only ever runs within this app's own
-// Express instance. The cast narrows in exactly one place instead of 16.
-export const authMiddleware: RequestHandler = asyncHandler(async (req, res, next) => {
+// Shared authentication/authorization logic for both middleware variants. The
+// exported middlewares are typed as plain `RequestHandler`s (not
+// `(req: AuthRequest, ...) => void`) so they can be passed straight to
+// `router.use`/`router.get` etc. without an `as any` cast at every call site:
+// a handler accepting the narrower `AuthRequest` isn't assignable where
+// Express expects one accepting `Request`, even though these functions only
+// ever run within this app's own Express instance. The cast narrows in
+// exactly one place instead of 16.
+async function authenticateRequest(req: Request, allowDeleted: boolean): Promise<void> {
   const authReq = req as AuthRequest;
   const authHeader = authReq.headers.authorization?.split(' ')[1];
   const cookieToken = parseCookie(req.headers.cookie, 'token');
   const token = authHeader || cookieToken;
 
   if (!token) {
-    return next(new UnauthorizedError('No token provided'));
+    throw new UnauthorizedError('No token provided');
   }
 
   // CSRF protection for cookie-based state-changing requests (#366)
@@ -84,7 +86,7 @@ export const authMiddleware: RequestHandler = asyncHandler(async (req, res, next
     const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : undefined);
     const allowed = getAllowedOrigins().map((o) => o.replace(/\/$/, ''));
     if (origin && !allowed.includes(origin.replace(/\/$/, ''))) {
-      return next(new ForbiddenError('Cross-site request forgery blocked'));
+      throw new ForbiddenError('Cross-site request forgery blocked');
     }
   }
 
@@ -92,7 +94,7 @@ export const authMiddleware: RequestHandler = asyncHandler(async (req, res, next
   try {
     decoded = verifyToken(token);
   } catch {
-    return next(new UnauthorizedError('Invalid token'));
+    throw new UnauthorizedError('Invalid token');
   }
 
   // A token's signature alone proves it was issued by this server, not
@@ -101,11 +103,24 @@ export const authMiddleware: RequestHandler = asyncHandler(async (req, res, next
   // lifetime (#270). Wrapped in asyncHandler so a DB error here (Express 4
   // does not forward a rejected async-middleware promise to next() on its
   // own) reaches the error handler instead of hanging the request.
-  if (await isUserDeleted(decoded.id)) {
-    return next(new UnauthorizedError('This account no longer exists'));
+  if (!allowDeleted && (await isUserDeleted(decoded.id))) {
+    throw new UnauthorizedError('This account no longer exists');
   }
 
   authReq.user = decoded;
+}
+
+export const authMiddleware: RequestHandler = asyncHandler(async (req, res, next) => {
+  await authenticateRequest(req, false);
+  next();
+});
+
+// Account deletion is idempotent: a token for an already soft-deleted
+// account must still reach the route so it can return the recorded
+// deletion instead of a generic 401. All other endpoints keep rejecting
+// soft-deleted accounts via authMiddleware (#270).
+export const authMiddlewareAllowDeleted: RequestHandler = asyncHandler(async (req, res, next) => {
+  await authenticateRequest(req, true);
   next();
 });
 
